@@ -1390,6 +1390,22 @@ func (c *VaultClient) SoftDelete(ctx context.Context, mount, path string) error 
 	return nil
 }
 
+// Purge deletes the metadata and every version of a secret. Unlike SoftDelete, this can not be undone.
+func (c *VaultClient) Purge(ctx context.Context, mount, path string) error {
+	if err := c.client.KVv2(mount).DeleteMetadata(ctx, path); err != nil {
+		return classify(err, "purge")
+	}
+	return nil
+}
+
+// Undelete restores the given soft-deleted versions of a secret. Destroyed versions can not be restored.
+func (c *VaultClient) Undelete(ctx context.Context, mount, path string, versions []int) error {
+	if err := c.client.KVv2(mount).Undelete(ctx, path, versions); err != nil {
+		return classify(err, "undelete")
+	}
+	return nil
+}
+
 func (c *VaultClient) List(ctx context.Context, mount, prefix string) ([]Entry, error) {
 	p := strings.TrimRight(mount, "/") + "/metadata/" + prefix
 	sec, err := c.client.Logical().ListWithContext(ctx, p)

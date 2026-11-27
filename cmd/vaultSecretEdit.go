@@ -59,6 +59,10 @@ type vaultKv2Provider interface {
 	// history (so it can be undeleted out-of-band).
 	SoftDelete(ctx context.Context, mount, path string) error
 
+	// Purge deletes the metadata and every version of a secret, which can
+	// not be undone.
+	Purge(ctx context.Context, mount, path string) error
+
 	// List returns the immediate children of prefix. Prefix is "" for the
 	// mount root; otherwise it ends with "/". Children that end in "/" are
 	// represented with IsDir == true.
