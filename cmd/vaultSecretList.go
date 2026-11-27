@@ -135,9 +135,14 @@ type browseModel struct {
 	err     string
 	status  string
 
-	// huh form for the "new secret" prompt
-	form    *huh.Form
-	newName string
+	// huh form for the "new secret" and "delete" prompts
+	form     *huh.Form
+	formKind browseFormKind
+	newName  string
+
+	// Secrets the delete prompt asks about, and the answer.
+	deletePaths  []string
+	deleteChoice string
 
 	// Output to BrowseWithStore.
 	selectedPath string
@@ -188,6 +193,46 @@ func sortEntries(items []vault.Entry) []vault.Entry {
 	return items
 }
 
+type browseFormKind int
+
+const (
+	browseFormNew browseFormKind = iota
+	browseFormDelete
+)
+
+const (
+	browseDeleteCancel    = "cancel"
+	browseDeleteSoft      = "soft"
+	browseDeletePermanent = "permanent"
+)
+
+type collectedMsg struct {
+	paths []string
+	err   error
+}
+
+type deletedSecretsMsg struct {
+	count     int
+	errs      []error
+	permanent bool
+}
+
+func (m *browseModel) collectCmd(prefix string) tea.Cmd {
+	store, mount, timeout := m.store, m.mount, m.timeout
+	return func() tea.Msg {
+		paths, err := collectSecrets(context.Background(), store, mount, prefix, timeout)
+		return collectedMsg{paths: paths, err: err}
+	}
+}
+
+func (m *browseModel) deleteCmd(paths []string, permanent bool) tea.Cmd {
+	store, mount, timeout := m.store, m.mount, m.timeout
+	return func() tea.Msg {
+		errs := deleteSecrets(context.Background(), store, mount, paths, permanent, timeout)
+		return deletedSecretsMsg{count: len(paths) - len(errs), errs: errs, permanent: permanent}
+	}
+}
+
 type listedMsg struct {
 	prefix string
 	items  []vault.Entry
@@ -226,13 +271,53 @@ func (m *browseModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cursor, m.offset = 0, 0
 		m.filter.SetValue("")
 		return m, nil
+	case collectedMsg:
+		m.loading = false
+		m.status = ""
+		if msg.err != nil {
+			m.err = vault.HumanizeError(msg.err, "list")
+			return m, nil
+		}
+		if len(msg.paths) == 0 {
+			m.status = "folder is empty, nothing to delete"
+			return m, nil
+		}
+		return m, m.openDeleteForm(msg.paths)
+	case deletedSecretsMsg:
+		m.loading = true
+		m.err = ""
+		if len(msg.errs) > 0 {
+			m.err = fmt.Sprintf("could not delete %d secret(s): %s", len(msg.errs), vault.HumanizeError(msg.errs[0], "delete"))
+		}
+		if msg.permanent {
+			m.status = fmt.Sprintf("permanently deleted %d secret(s)", msg.count)
+		} else {
+			m.status = fmt.Sprintf("soft-deleted %d secret(s), listed until deleted permanently", msg.count)
+		}
+		return m, m.loadCmd(m.prefix)
 	}
 
-	// "New secret" prompt owns input while open.
+	// Prompts own input while open.
 	if m.form != nil {
 		f, cmd := m.form.Update(msg)
 		if ff, ok := f.(*huh.Form); ok {
 			m.form = ff
+		}
+		if m.formKind == browseFormDelete {
+			switch m.form.State {
+			case huh.StateCompleted:
+				m.form = nil
+				if m.deleteChoice == browseDeleteCancel {
+					return m, cmd
+				}
+				m.loading = true
+				m.status = "deleting…"
+				return m, tea.Batch(cmd, m.deleteCmd(m.deletePaths, m.deleteChoice == browseDeletePermanent))
+			case huh.StateAborted:
+				m.form = nil
+				return m, cmd
+			}
+			return m, cmd
 		}
 		switch m.form.State {
 		case huh.StateCompleted:
@@ -343,11 +428,55 @@ func (m *browseModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "n":
 		return m, m.openNewForm()
+	case "d", "delete":
+		if len(items) == 0 {
+			return m, nil
+		}
+		it := items[m.cursor]
+		if !it.IsDir {
+			return m, m.openDeleteForm([]string{m.prefix + it.Name})
+		}
+		m.loading = true
+		m.status = "looking up secrets…"
+		return m, m.collectCmd(m.prefix + it.Name + "/")
 	}
 	return m, nil
 }
 
+func (m *browseModel) openDeleteForm(paths []string) tea.Cmd {
+	m.formKind = browseFormDelete
+	m.deletePaths = paths
+	m.deleteChoice = browseDeleteCancel
+
+	var desc strings.Builder
+	for i, p := range paths {
+		if i == vaultSecretDeleteListMax {
+			_, _ = fmt.Fprintf(&desc, "… and %d more\n", len(paths)-i)
+			break
+		}
+		_, _ = fmt.Fprintf(&desc, "%s/%s\n", strings.TrimRight(m.mount, "/"), p)
+	}
+
+	m.form = huh.NewForm(
+		huh.NewGroup(
+			huh.NewNote().
+				Title(fmt.Sprintf("Delete %d secret(s)", len(paths))).
+				Description(desc.String()),
+			huh.NewSelect[string]().
+				Title("How?").
+				Options(
+					huh.NewOption("cancel", browseDeleteCancel),
+					huh.NewOption("soft-delete latest version (restorable)", browseDeleteSoft),
+					huh.NewOption("delete permanently, including all versions", browseDeletePermanent),
+				).
+				Value(&m.deleteChoice),
+		),
+	).WithShowHelp(true).WithTheme(huh.ThemeFunc(huh.ThemeCharm))
+	return m.form.Init()
+}
+
 func (m *browseModel) openNewForm() tea.Cmd {
+	m.formKind = browseFormNew
 	m.newName = ""
 	existing := map[string]bool{}
 	for _, it := range m.items {
@@ -415,10 +544,7 @@ func (m *browseModel) View() tea.View {
 	items := m.filteredItems()
 
 	// Viewport: reserve a few lines for header, status, footer.
-	view := m.height - 6
-	if view < 5 {
-		view = 5
-	}
+	view := max(m.height-6, 5)
 	m.adjustOffset(view, len(items))
 
 	if len(items) == 0 {
@@ -479,7 +605,7 @@ func (m *browseModel) View() tea.View {
 	}
 
 	b.WriteString(tui.HelpStyle.Render(
-		"\n  ↑/↓ move  ·  enter open  ·  h/← up  ·  / filter  ·  n new  ·  r reload  ·  q quit",
+		"\n  ↑/↓ move  ·  enter open  ·  h/← up  ·  / filter  ·  n new  ·  d delete  ·  r reload  ·  q quit",
 	))
 
 	v := tea.NewView(b.String())

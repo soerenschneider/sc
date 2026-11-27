@@ -25,8 +25,8 @@ func decodeJSON(t *testing.T, s string) map[string]any {
 	return out
 }
 
-const mixedSecret = `{
-	"str": "s3cret",
+const mixedValue = `{
+	"str": "l33t",
 	"json_str": "{\"a\":1}",
 	"num": 42,
 	"big": 12345678901234567890,
@@ -38,10 +38,10 @@ const mixedSecret = `{
 }`
 
 func TestEncodeValues(t *testing.T) {
-	data, jsonKeys := EncodeValues(decodeJSON(t, mixedSecret))
+	data, jsonKeys := EncodeValues(decodeJSON(t, mixedValue))
 
 	wantData := map[string]string{
-		"str":      "s3cret",
+		"str":      "l33t",
 		"json_str": `{"a":1}`,
 		"num":      "42",
 		"big":      "12345678901234567890",
@@ -61,7 +61,7 @@ func TestEncodeValues(t *testing.T) {
 }
 
 func TestDecodeValuesRoundTrip(t *testing.T) {
-	raw := decodeJSON(t, mixedSecret)
+	raw := decodeJSON(t, mixedValue)
 	if got := DecodeValues(EncodeValues(raw)); !reflect.DeepEqual(got, raw) {
 		t.Errorf("round trip changed the secret\nwant %#v\ngot  %#v", raw, got)
 	}
@@ -74,7 +74,7 @@ func TestDecodeValues(t *testing.T) {
 		jsonKey  bool
 		expected any
 	}{
-		{"string stays string", "s3cret", false, "s3cret"},
+		{"string stays string", "l33t", false, "l33t"},
 		{"string looking like json stays string", `["a"]`, false, `["a"]`},
 		{"edited list", `["a","b","c"]`, true, []any{"a", "b", "c"}},
 		{"edited object", `{"port":5433}`, true, map[string]any{"port": json.Number("5433")}},
@@ -105,7 +105,7 @@ func TestGetPutRoundTrip(t *testing.T) {
 		}
 		switch r.Method {
 		case http.MethodGet:
-			_, _ = w.Write([]byte(`{"data":{"data":` + mixedSecret + `,"metadata":{"version":3,"created_time":"2026-11-04T10:00:00Z"}}}`))
+			_, _ = w.Write([]byte(`{"data":{"data":` + mixedValue + `,"metadata":{"version":3,"created_time":"2026-11-04T10:00:00Z"}}}`))
 		case http.MethodPut, http.MethodPost:
 			var body struct {
 				Data    map[string]any `json:"data"`
@@ -142,7 +142,7 @@ func TestGetPutRoundTrip(t *testing.T) {
 	if _, err := c.Put(context.Background(), "secret", "app", DecodeValues(sec.Data, sec.JSONKeys), sec.Version); err != nil {
 		t.Fatal(err)
 	}
-	if want := decodeJSON(t, mixedSecret); !reflect.DeepEqual(written, want) {
+	if want := decodeJSON(t, mixedValue); !reflect.DeepEqual(written, want) {
 		t.Errorf("written secret differs from the read one\nwant %#v\ngot  %#v", want, written)
 	}
 }
