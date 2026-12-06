@@ -51,7 +51,29 @@ like "myproject.sub"), pick "＋ create new…" at the bottom of the list
 and type the full dotted name in the follow-up input.
 
 An optional Depends-on step lists pending tasks; "(none)" is the default,
-so enter skips it. Pick a task to append depends:<ID> to the invocation.`,
+so enter skips it. Pick a task to append depends:<ID> to the invocation.
+
+The project and tags are pre-selected based on the description, marked
+with ✨ and the reason. They are deduced from, in this order:
+  - rules in the taxonomy YAML, mapping keywords to a project and/or tags.
+    A rule applies if any of its keywords is found; a single word also
+    matches longer words starting with it ("zahnarzt" → "Zahnarzttermin"):
+      suggestions:
+        - keywords: [zahnarzt, dentist]
+          project: health
+          tags: ["@phone"]
+        - keywords: ["tax return", steuer]
+          project: finance
+  - a description word matching the last part of a project name,
+    e.g. "openbao" → homelab.openbao
+  - the projects and tags of existing tasks with similar descriptions
+Tags the context's write filter adds, other location tags if it adds one,
+and projects outside the one it sets are not suggested.
+
+If a taskwarrior context is active, the first step asks which context to
+add the task under, the active one pre-selected along with what its write
+filter adds to the task, e.g. +@work. The choice applies to this task only
+(via rc.context); switch the active context with 'sc task context'.`,
 	RunE: runTaskAdd,
 }
 
@@ -94,33 +116,123 @@ func runTaskAdd(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("fetching taskwarrior tasks for depends-on picker: %w", err)
 	}
 
-	opts, ok, err := runAddForm(projects, tags, tasks, cfg)
+	// Suggestions are a convenience, so failing to fetch the history is not
+	// fatal: they still work off the configured rules and project names.
+	history, _ := taskwarrior.History(ctx)
+	suggester := taskwarrior.NewSuggester(cfg, projects, tags, history)
+
+	// Taskwarrior adds the active context's write filter to the new task,
+	// so the context can be changed for this task. Like the history, it is
+	// not essential: without it, taskwarrior's active context applies.
+	var tc taskContexts
+	if contexts, current, err := taskwarrior.Contexts(ctx); err == nil {
+		tc = taskContexts{all: contexts, active: current, known: true}
+	}
+
+	suggest := func(description string, chosen *string) taskwarrior.Suggestion {
+		return suggestForContext(suggester, cfg, tc, description, chosen)
+	}
+	opts, ok, err := runAddForm(projects, tags, tasks, cfg, suggest, tc)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return nil
 	}
-	return confirmAndCreate(ctx, opts)
+	return confirmAndCreate(ctx, opts, tc)
+}
+
+// taskContexts are the taskwarrior contexts as known to 'task add'.
+type taskContexts struct {
+	all []taskwarrior.Context
+	// active is the active context, "" if none.
+	active string
+	// known is false if the contexts could not be fetched.
+	known bool
+}
+
+// pickable reports whether the add form offers a choice of context: only if
+// one is active, as the task is otherwise added without any write filter
+// anyway, which is what the user expects.
+func (tc taskContexts) pickable() bool {
+	return tc.known && tc.active != ""
+}
+
+// suggestForContext suggests a project and tags for description, a task
+// added under the context chosen (nil: the active one, "": none). What the
+// context's write filter already decides is not suggested.
+//
+// All tasks vote, not only those matching the context's read filter: tasks
+// without a location tag belong to no location context, yet are the best
+// evidence for e.g. homelab tasks.
+func suggestForContext(suggester *taskwarrior.Suggester, cfg *taskwarrior.Config, tc taskContexts, description string, chosen *string) taskwarrior.Suggestion {
+	suggestion := suggester.Suggest(description)
+	name := tc.active
+	if chosen != nil {
+		name = *chosen
+	}
+	if c, found := taskwarrior.FindContext(tc.all, name); found {
+		suggestion = suggestion.RespectContext(taskwarrior.ParseWriteFilter(c.Write), cfg)
+	}
+	return suggestion
 }
 
 // ---------------------------------------------------------------------------
 // form
 // ---------------------------------------------------------------------------
 
-func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarrior.Config) (taskwarrior.AddOptions, bool, error) {
+func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarrior.Config, suggest func(description string, chosen *string) taskwarrior.Suggestion, tc taskContexts) (taskwarrior.AddOptions, bool, error) {
 	var (
 		opts       taskwarrior.AddOptions
 		newProject string
 		newTagsRaw string
 	)
 
-	// Pre-fill the Project field with the configured default (or "inbox"
-	// if the projects list contains it, or empty otherwise). When the
-	// picker opens, the cursor lands on this pre-selection.
-	opts.Project = cfg.ResolveDefaultProject()
+	// 1. Context and description. Asked in a form of their own, as the
+	// project and tags pre-selected in the main form are deduced from the
+	// description. The context comes first so that a task meant for another
+	// context is caught before anything else is entered; enter keeps the
+	// active one.
+	fields := []huh.Field{}
+	selectedContext := tc.active
+	if tc.pickable() {
+		fields = append(fields, huh.NewSelect[string]().
+			Title("Context").
+			Description("For this task only · its write filter is added · enter keeps the active one").
+			Options(contextPickerOptions(tc)...).
+			Value(&selectedContext))
+	}
+	fields = append(fields, huh.NewInput().
+		Title("Description").
+		Description("Required — the task itself").
+		Placeholder("e.g. Ship the quarterly report").
+		Value(&opts.Description).
+		Validate(nonEmpty("description")))
 
+	descriptionForm := huh.NewForm(
+		huh.NewGroup(fields...).Title("✎  New task"),
+	).WithShowHelp(true).WithTheme(huh.ThemeFunc(taskAddTheme))
+
+	if err := descriptionForm.Run(); err != nil {
+		if errors.Is(err, huh.ErrUserAborted) {
+			return opts, false, nil
+		}
+		return opts, false, err
+	}
+	if tc.pickable() {
+		opts.Context = &selectedContext
+	}
+
+	// Pre-fill the Project field with the suggested project, falling back to
+	// the configured default (or "inbox" if the projects list contains it,
+	// or empty otherwise). When the picker opens, the cursor lands on this
+	// pre-selection.
+	opts.Project = cfg.ResolveDefaultProject()
 	locationTags, otherTags := taskwarrior.SplitLocationTags(tags, cfg)
+	view := applySuggestion(suggest(opts.Description, opts.Context), &opts, projects, locationTags, otherTags,
+		"↑↓ navigate · enter picks · / filters (esc exits) · pick ＋ to create new")
+	projects = view.Projects
+	newTagsRaw = view.ExtraTags
 
 	// Sort projects for a stable suggestion order.
 	sort.Strings(projects)
@@ -128,10 +240,10 @@ func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarr
 	locationOpts := buildLocationOptions(locationTags)
 	tagOpts := buildCategorizedTagOptions(otherTags, cfg)
 
-	// Project picker options with the configured default pre-selected.
-	// opts.Project was set to the same default above, so huh's cursor lands
+	// Project picker options with the pre-filled project pre-selected.
+	// opts.Project was set to the same value above, so huh's cursor lands
 	// on it. See projectPickerOptions for the ordering.
-	projectOpts := projectPickerOptions(projects, cfg, cfg.ResolveDefaultProject())
+	projectOpts := projectPickerOptions(projects, cfg, opts.Project)
 
 	// Depends-on picker options: "(none)" sentinel first (value ""),
 	// then each pending task labelled "[ID] description (project)".
@@ -146,16 +258,6 @@ func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarr
 	}
 
 	groups := []*huh.Group{
-		// 1. Description.
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Description").
-				Description("Required — the task itself").
-				Placeholder("e.g. Ship the quarterly report").
-				Value(&opts.Description).
-				Validate(nonEmpty("description")),
-		).Title("✎  New task"),
-
 		// 2. Project picker. Filterable Select over the project list with
 		// the configured default pre-selected; huh's built-in "/" key
 		// activates filter mode (esc/enter exits filter). The last
@@ -164,7 +266,7 @@ func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarr
 		huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Project").
-				Description("↑↓ navigate · enter picks · / filters (esc exits) · pick ＋ to create new").
+				Description(view.ProjectDescription).
 				Options(projectOpts...).
 				Value(&opts.Project).
 				Height(pickerHeight(len(projectOpts))),
@@ -234,7 +336,7 @@ func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarr
 		huh.NewGroup(
 			huh.NewMultiSelect[string]().
 				Title("Tags").
-				Description(`Grouped by purpose · space to toggle · "/" to filter`).
+				Description(view.TagsDescription).
 				Options(tagOpts...).
 				Value(&opts.Tags).
 				Height(pickerHeight(len(tagOpts))),
@@ -287,6 +389,114 @@ func runAddForm(projects, tags []string, tasks []taskwarrior.Task, cfg *taskwarr
 	}
 	opts.Tags = dedupe(opts.Tags)
 	return opts, true, nil
+}
+
+// contextPickerOptions lists the contexts with what their write filter adds
+// to the task, the active one first so it is the default, then the others
+// by name, then "(none)".
+func contextPickerOptions(tc taskContexts) []huh.Option[string] {
+	label := func(name string) string {
+		c, _ := taskwarrior.FindContext(tc.all, name)
+		l := name
+		if name == tc.active {
+			l += " (active)"
+		}
+		if c.Write != "" {
+			l += "  " + tui.DimStyle.Render("adds "+c.Write)
+		}
+		return l
+	}
+
+	options := []huh.Option[string]{huh.NewOption(label(tc.active), tc.active)}
+	for _, c := range tc.all {
+		if c.Name != tc.active {
+			options = append(options, huh.NewOption(label(c.Name), c.Name))
+		}
+	}
+	return append(options, huh.NewOption("(none)  "+tui.DimStyle.Render("adds nothing"), ""))
+}
+
+// describeAddContext renders the context the task is added under for the
+// confirmation, stating what its write filter adds to the task. It is ""
+// if there is nothing to tell.
+func describeAddContext(opts taskwarrior.AddOptions, tc taskContexts) string {
+	if opts.Context == nil {
+		return ""
+	}
+	name := *opts.Context
+	var line string
+	if name == "" {
+		line = "🧭  no context"
+	} else {
+		line = "🧭  context " + name
+		if c, found := taskwarrior.FindContext(tc.all, name); found && c.Write != "" {
+			line += " · adds " + c.Write
+		}
+	}
+	if name != tc.active {
+		line += " · this task only, active: " + contextName(tc.active)
+	}
+	return tui.DimStyle.Render(line)
+}
+
+// tagsFieldDescription is the help text of the Tags multiselect.
+const tagsFieldDescription = `Grouped by purpose · space to toggle · "/" to filter`
+
+// suggestionView is how a suggestion is presented in the form.
+type suggestionView struct {
+	// Projects is the project list, extended by the suggested project if a
+	// rule named one that has no tasks yet.
+	Projects []string
+	// ProjectDescription and TagsDescription are the help texts of the
+	// Project and Tags fields, prefixed with what was suggested and why.
+	ProjectDescription string
+	TagsDescription    string
+	// ExtraTags are suggested tags unknown so far, for the free-form input.
+	ExtraTags string
+}
+
+// applySuggestion pre-selects the suggested project and tags in opts: the
+// project in the Project picker, the first location tag in the Location
+// Select, known tags in the multiselect, and tags unknown so far (only
+// possible via rules) in the free-form input, so all of them stay visible
+// and can be deselected. Fields without a suggestion keep their value.
+func applySuggestion(suggestion taskwarrior.Suggestion, opts *taskwarrior.AddOptions, projects, locationTags, otherTags []string, projectDescription string) suggestionView {
+	view := suggestionView{
+		Projects:           projects,
+		ProjectDescription: projectDescription,
+		TagsDescription:    tagsFieldDescription,
+	}
+
+	if suggestion.Project != "" {
+		opts.Project = suggestion.Project
+		if !slices.Contains(projects, suggestion.Project) {
+			view.Projects = append(slices.Clone(projects), suggestion.Project)
+		}
+		view.ProjectDescription = fmt.Sprintf("✨ suggested %s (%s)\n%s", suggestion.Project, suggestion.ProjectReason, projectDescription)
+	}
+
+	var unknownTags []string
+	for _, tag := range suggestion.Tags {
+		switch {
+		case slices.Contains(locationTags, tag) && opts.Location == "":
+			opts.Location = tag
+		case slices.Contains(otherTags, tag):
+			opts.Tags = append(opts.Tags, tag)
+		case !slices.Contains(locationTags, tag):
+			unknownTags = append(unknownTags, tag)
+		}
+	}
+	view.ExtraTags = strings.Join(unknownTags, " ")
+
+	if len(suggestion.Tags) > 0 {
+		suggested := make([]string, len(suggestion.Tags))
+		for i, tag := range suggestion.Tags {
+			suggested[i] = fmt.Sprintf("+%s (%s)", tag, suggestion.TagReasons[tag])
+		}
+		view.TagsDescription = "✨ pre-selected " + strings.Join(suggested, ", ") + "\n" + tagsFieldDescription
+	}
+
+	return view
 }
 
 // projectPickerOptions builds the Project Select options in a stable order:
@@ -482,13 +692,18 @@ func renderPreview(opts taskwarrior.AddOptions) string {
 	return b.String()
 }
 
-func confirmAndCreate(ctx context.Context, opts taskwarrior.AddOptions) error {
+func confirmAndCreate(ctx context.Context, opts taskwarrior.AddOptions, tc taskContexts) error {
+	preview := renderPreview(opts)
+	if line := describeAddContext(opts, tc); line != "" {
+		preview += "\n" + line
+	}
+
 	confirm := false
 	form := huh.NewForm(
 		huh.NewGroup(
 			huh.NewConfirm().
 				Title("Create this task?").
-				Description(renderPreview(opts)).
+				Description(preview).
 				Affirmative("Create").
 				Negative("Cancel").
 				Value(&confirm),

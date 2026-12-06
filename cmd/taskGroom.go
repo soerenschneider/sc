@@ -14,6 +14,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -35,7 +36,10 @@ due, then apply with 'task <id> modify'.
 
 Uses the same taxonomy YAML as 'task add' (default ~/.sc/taskwarrior.yaml,
 override with --config). Tasks are processed oldest-first. For each one you
-can Apply the changes, Skip it (leave it in the inbox), or Quit the sweep.`,
+can Apply the changes, Skip it (leave it in the inbox), or Quit the sweep.
+
+Like 'task add', the project and tags are pre-selected based on the task's
+description, marked with ✨ and the reason. See 'sc task add --help'.`,
 	RunE: runTaskGroom,
 }
 
@@ -90,10 +94,21 @@ func runTaskGroom(cmd *cobra.Command, _ []string) error {
 	}
 	sort.Strings(targetProjects)
 
+	// Suggestions are a convenience, so failing to fetch the history is not
+	// fatal: they still work off the configured rules and project names.
+	history, _ := taskwarrior.History(ctx)
+
 	groomed := 0
 groomLoop:
 	for i, t := range inbox {
-		opts, ok, err := runGroomForm(t, targetProjects, tags, cfg, i+1, len(inbox))
+		// The groomed task itself is part of the history and would vote for
+		// its own tags, so it is left out.
+		others := slices.DeleteFunc(slices.Clone(history), func(h taskwarrior.HistoryTask) bool {
+			return h.ID == t.ID
+		})
+		suggestion := taskwarrior.NewSuggester(cfg, targetProjects, tags, others).Suggest(t.Description)
+
+		opts, ok, err := runGroomForm(t, targetProjects, tags, cfg, suggestion, i+1, len(inbox))
 		if err != nil {
 			return err
 		}
@@ -123,10 +138,11 @@ groomLoop:
 }
 
 // runGroomForm runs the per-task grooming form. It mirrors runAddForm but
-// seeds the description from the captured task and starts the project picker
-// empty (so the user must choose a real project). Returns ok=false if the
-// user aborts the form (esc), which the caller treats as quitting the sweep.
-func runGroomForm(t taskwarrior.Task, projects, tags []string, cfg *taskwarrior.Config, idx, total int) (taskwarrior.AddOptions, bool, error) {
+// seeds the description from the captured task and pre-selects the suggested
+// project, or starts the project picker empty if there is none (so the user
+// must choose a real project). Returns ok=false if the user aborts the form
+// (esc), which the caller treats as quitting the sweep.
+func runGroomForm(t taskwarrior.Task, projects, tags []string, cfg *taskwarrior.Config, suggestion taskwarrior.Suggestion, idx, total int) (taskwarrior.AddOptions, bool, error) {
 	var (
 		opts       taskwarrior.AddOptions
 		newProject string
@@ -134,14 +150,21 @@ func runGroomForm(t taskwarrior.Task, projects, tags []string, cfg *taskwarrior.
 	)
 
 	// Seed the description from the captured task; leave the project empty
-	// so the picker forces a real choice (that's the point of grooming).
+	// unless one is suggested, so the picker forces a real choice (that's
+	// the point of grooming).
 	opts.Description = t.Description
 	opts.Project = ""
 
 	locationTags, otherTags := taskwarrior.SplitLocationTags(tags, cfg)
+	view := applySuggestion(suggestion, &opts, projects, locationTags, otherTags,
+		"↑↓ navigate · enter picks · / filters · ＋ to create new · (none) removes the project")
+	projects = view.Projects
+	sort.Strings(projects)
+	newTagsRaw = view.ExtraTags
+
 	locationOpts := buildLocationOptions(locationTags)
 	tagOpts := buildCategorizedTagOptions(otherTags, cfg)
-	projectOpts := projectPickerOptions(projects, cfg, "")
+	projectOpts := projectPickerOptions(projects, cfg, opts.Project)
 
 	groups := []*huh.Group{
 		huh.NewGroup(
@@ -155,7 +178,7 @@ func runGroomForm(t taskwarrior.Task, projects, tags []string, cfg *taskwarrior.
 		huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Project").
-				Description("↑↓ navigate · enter picks · / filters · ＋ to create new · (none) removes the project").
+				Description(view.ProjectDescription).
 				Options(projectOpts...).
 				Value(&opts.Project).
 				Height(pickerHeight(len(projectOpts))),
@@ -200,7 +223,7 @@ func runGroomForm(t taskwarrior.Task, projects, tags []string, cfg *taskwarrior.
 		huh.NewGroup(
 			huh.NewMultiSelect[string]().
 				Title("Tags").
-				Description(`Grouped by purpose · space to toggle · "/" to filter`).
+				Description(view.TagsDescription).
 				Options(tagOpts...).
 				Value(&opts.Tags).
 				Height(pickerHeight(len(tagOpts))),

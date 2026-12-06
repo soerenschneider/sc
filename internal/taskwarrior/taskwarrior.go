@@ -40,6 +40,10 @@ type Config struct {
 	DefaultProject    string        `yaml:"default_project"`
 	AllowEmptyProject bool          `yaml:"allow_empty_project"`
 	TagCategories     []TagCategory `yaml:"tag_categories"`
+
+	// SuggestionRules map keywords in task descriptions to a project and/or
+	// tags, see Suggester.
+	SuggestionRules []SuggestionRule `yaml:"suggestions"`
 }
 
 type TagCategory struct {
@@ -152,6 +156,12 @@ type AddOptions struct {
 	Due          string
 	DependsID    string // task ID as string; "" means no dependency
 	DependsLabel string // human label like "[5] Fix login bug", for preview
+
+	// Context is the taskwarrior context the task is added under, whose
+	// write filter taskwarrior applies to it; "" means none. It overrides
+	// the active context for this one invocation only. nil keeps the
+	// active context.
+	Context *string
 }
 
 // Task is a minimal projection of a taskwarrior task, enough to render a
@@ -346,7 +356,12 @@ func dedupe(xs []string) []string {
 
 // BuildArgs turns the collected options into a `task add …` argument vector.
 func BuildArgs(opts AddOptions) []string {
-	args := []string{"add", opts.Description}
+	var args []string
+	if opts.Context != nil {
+		// rc.context= (empty) clears the context for this invocation.
+		args = append(args, "rc.context="+*opts.Context)
+	}
+	args = append(args, "add", opts.Description)
 	if opts.Project != "" {
 		args = append(args, "project:"+opts.Project)
 	}
