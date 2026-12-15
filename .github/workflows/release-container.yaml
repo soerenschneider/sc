@@ -31,7 +31,7 @@ jobs:
       # empty if nothing is to be released
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: googleapis/release-please-action@v5.0.0
+      - uses: googleapis/release-please-action@v5.0.3
         name: release
         id: release
         if: ${{ github.event_name == 'push' }}
@@ -159,7 +159,7 @@ jobs:
         env:
           TAG: ${{ needs.release-please.outputs.tag }}
 
-      - uses: sigstore/cosign-installer@v4.1.3
+      - uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign checksums
         run: make sign
